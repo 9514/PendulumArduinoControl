@@ -1,0 +1,98 @@
+#include <Encoder.h>
+const int conPin1=4;
+const int conPin2=5;
+const int EncoderPin1=2;
+const int EncoderPin2=3;
+// 1. 你的编码器专属参数（已确认）
+const int ENCODER_PPR = 28;                 // AB相4倍频：7脉冲/相 × 4 = 28计数/圈
+const int GEAR_RATIO = 10;                  // 减速比10（你已确认）
+Encoder myEnc(EncoderPin1, EncoderPin2);    // C1(A相)→D4，C2(B相)→D5（AB相核心）
+
+// 2. 变量
+long encoderCount = 0;            // AB相总计数（4倍频后）
+float outputAngle = 0.0;          // 输出轴实际角度（你要的核心值）
+float OutputAngle=0.0;  
+float Kp=3;
+float Ki=0;
+float Kd=0.01;
+
+float integral=0,lastError=0,pidOutput=0,target=0,error=0,derivative=0;
+int pwmSpeed=0;
+static long lastPrint = 0;
+
+// ========== 软件PWM相关变量 ==========
+const unsigned long PWM_PERIOD = 10000;     // PWM周期 10ms = 10000微秒
+unsigned long now=0;                        //当前时间 
+unsigned long lastPwmToggle = 0;             // 上次电平切换的时间戳（微秒）
+unsigned long driveTime;                    //驱动时长
+// ==========================================
+
+// 3. 电机控制（纯电平驱动，匹配你的H桥）
+void forward() {digitalWrite(conPin1,HIGH);digitalWrite(conPin2,LOW);}
+void backward() {digitalWrite(conPin1,LOW);digitalWrite(conPin2,HIGH);}
+void brake() {digitalWrite(conPin1, HIGH);digitalWrite(conPin2, HIGH);}  // 刹车
+void coast() {digitalWrite(conPin1, LOW);digitalWrite(conPin2, LOW);}   // 滑行（快速衰减模式）——对应真值表 00
+
+void calPid(float currentAngle){
+  error=target-currentAngle;
+  integral=integral+error*0.01;         //采样时间0.01s=10ms
+  // 2. 积分限幅，防止超调
+  if(integral > 200) {integral = 200;}
+  if(integral <-200) {integral=-200;}
+  derivative = (error - lastError) / 0.01;    // 3. 微分项（误差变化率）
+  lastError = error;
+  pidOutput = Kp * error + Ki * integral + Kd * derivative;     // 4. PID输出
+  lastError=error;
+  if(pidOutput>255) pidOutput=220;
+  if(pidOutput<-255) pidOutput=-254;
+}
+// 4. 读取输出轴角度（核心：AB相计数+减速比）
+void readOutputAngle() {
+  encoderCount = myEnc.read();  // 读取AB相4倍频计数
+  outputAngle = (float)encoderCount / ENCODER_PPR * 360 / GEAR_RATIO;   // 公式：(AB相计数 / 28) × 360° ÷ 10 = 输出轴角度
+  OutputAngle = fmod(outputAngle, 360.0); // 先取模0~360°
+  if (OutputAngle >= 180) { OutputAngle -= 360; // 181°→-179°，350°→-10°
+  } 
+  else if (OutputAngle <= -180) { OutputAngle +=360; // 防止负数取模异常
+  }
+
+  // 串口打印（精准到0.1°）
+  if(millis()-lastPrint>500){
+    Serial.print("原始累计角度：");
+    Serial.print(outputAngle, 1);
+    Serial.print("° | 归一化角度：");
+    Serial.print(OutputAngle, 1);
+    Serial.print("°");
+    Serial.print(" | error:");
+    Serial.print(error,2);
+    Serial.print(" | pidOutput:");
+    Serial.print(pidOutput);
+    Serial.print(" |driveTime:");
+    Serial.println(driveTime);
+    lastPrint=millis();
+  }
+
+}
+
+void setup() {
+  pinMode(conPin1, OUTPUT);
+  pinMode(conPin2, OUTPUT);
+  Serial.begin(9600);
+  myEnc.write(0); // 初始化计数=0，输出轴初始角度=0°
+  Serial.println("=== PWM调试 ===");
+}
+
+void loop() {
+  readOutputAngle(); // 实时读取角度
+  calPid(OutputAngle);
+  float abspidOutput=abs(pidOutput);
+  driveTime = map(abspidOutput, 0, 255, 0, PWM_PERIOD);  // 计算当前目标占空比对应的高电平时间
+  while(true)
+  {
+    now=micros();          //当前时间
+    if (now - lastPwmToggle < driveTime) { pidOutput>0? forward():backward();}
+    else if (now - lastPwmToggle <PWM_PERIOD) {brake();}
+    else {lastPwmToggle=now;coast();break;}
+  }
+
+}
